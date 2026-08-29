@@ -72,6 +72,47 @@ class NetworkScanner:
                                     interfaces.append({"name": name, "ip": ip, "netmask": netmask})
             except Exception as e:
                 logger.error(f"Error parsing ip addr: {e}")
+
+        elif self.os_type == "Darwin":
+            # Parse ifconfig. macOS has no `ip` command, and its `ipconfig`
+            # is an unrelated DHCP tool, not the Windows one.
+            try:
+                output = subprocess.check_output(["ifconfig"], encoding="utf-8", errors="ignore")
+                name = None
+                skip = False
+                for line in output.split("\n"):
+                    if not line:
+                        continue
+
+                    if not line[0].isspace():
+                        # en0: flags=8863<UP,BROADCAST,SMART,RUNNING,...> mtu 1500
+                        name = line.split(":")[0]
+                        # Loopback and point-to-point (VPN) links have no sweepable subnet
+                        skip = "LOOPBACK" in line or "POINTOPOINT" in line
+                        continue
+
+                    line = line.strip()
+                    if skip or not line.startswith("inet "):
+                        continue
+
+                    # inet 192.168.1.17 netmask 0xffffff00 broadcast 192.168.1.255
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    ip = parts[1]
+                    netmask = "255.255.255.0"  # Default if missing
+                    if "netmask" in parts:
+                        idx = parts.index("netmask") + 1
+                        if idx < len(parts):
+                            raw = parts[idx]
+                            # macOS prints the mask in hex: 0xffffff00
+                            if raw.lower().startswith("0x"):
+                                netmask = str(ipaddress.IPv4Address(int(raw, 16)))
+                            else:
+                                netmask = raw
+                    interfaces.append({"name": name, "ip": ip, "netmask": netmask})
+            except Exception as e:
+                logger.error(f"Error parsing ifconfig: {e}")
         
         return interfaces
 
@@ -156,14 +197,17 @@ class NetworkScanner:
         self.stop_event.set()
 
     def _ping(self, ip: str) -> bool:
-        param = '-n' if self.os_type == 'Windows' else '-c'
-        timeout_param = '-w' if self.os_type == 'Windows' else '-W'
-        timeout_val = '500' if self.os_type == 'Windows' else '1' # Windows ms, Linux s
-
-        # Build command
-        # Windows: ping -n 1 -w 500 <ip>
-        # Linux: ping -c 1 -W 1 <ip>
-        cmd = ['ping', param, '1', timeout_param, timeout_val, ip]
+        # Windows: ping -n 1 -w 500 <ip>      (-w is ms)
+        # Linux:   ping -c 1 -W 1 <ip>        (-W is seconds)
+        # macOS:   ping -c 1 -t 1 <ip>        (-W is ms here; -t bounds the whole
+        #                                      run in seconds. -t is TTL on Linux,
+        #                                      so the two must not share a branch.)
+        if self.os_type == 'Windows':
+            cmd = ['ping', '-n', '1', '-w', '500', ip]
+        elif self.os_type == 'Darwin':
+            cmd = ['ping', '-c', '1', '-t', '1', ip]
+        else:
+            cmd = ['ping', '-c', '1', '-W', '1', ip]
         
         try:
             # CREATE_NO_WINDOW for Windows to avoid console popups
@@ -190,18 +234,30 @@ class NetworkScanner:
         # Better: run arp -a <ip>
         
         try:
-            cmd = ['arp', '-a', ip]
+            # macOS arp rejects `-a <host>` with a usage error; it wants `-n <host>`.
+            cmd = ['arp', '-n', ip] if self.os_type == 'Darwin' else ['arp', '-a', ip]
             output = subprocess.check_output(cmd, encoding='utf-8', errors='ignore', creationflags=subprocess.CREATE_NO_WINDOW if self.os_type=='Windows' else 0)
             
             # Regex for MAC
             # Windows: "  192.168.1.1  00-11-22-33-44-55  dynamic"
             # Linux: "? (192.168.1.1) at 00:11:22:33:44:55 [ether] on eth0"
-            search_mac = re.search(r"([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})", output)
+            # macOS: "? (192.168.1.1) at e8:1:8d:2d:ec:45 on en0 ifscope [ethernet]"
+            #        -- note macOS strips leading zeros, so octets may be 1 digit.
+            search_mac = re.search(r"(?:[0-9A-Fa-f]{1,2}[:-]){5}[0-9A-Fa-f]{1,2}", output)
             if search_mac:
-                return search_mac.group().upper().replace("-", ":")
+                return self._normalize_mac(search_mac.group())
         except:
             pass
         return "Unknown"
+
+    @staticmethod
+    def _normalize_mac(mac: str) -> str:
+        """Pad zero-stripped octets back to AA:BB:CC:DD:EE:FF form.
+
+        macOS prints 'e8:1:8d:2d:ec:45'. The vendor cache and the macvendors
+        API both key on the padded form, so normalize at the source.
+        """
+        return ":".join(o.zfill(2).upper() for o in re.split(r"[:-]", mac))
 
     def _get_hostname(self, ip: str) -> str:
         try:

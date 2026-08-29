@@ -86,6 +86,7 @@ class NetScanApp(tk.Tk):
         
         self.tree_host.pack(fill='both', expand=True, padx=5, pady=5)
         self.tree_host.bind("<Button-3>", self.show_context_menu)
+        self.tree_host.bind("<Button-2>", self.show_context_menu)  # BIND: right-click on Aqua
         
         # Status Bar
         self.status_host = ttk.Label(self.tab_host, text="Ready")
@@ -122,6 +123,7 @@ class NetScanApp(tk.Tk):
         
         self.tree_wifi.pack(fill='both', expand=True, padx=5, pady=5)
         self.tree_wifi.bind("<Button-3>", self.show_context_menu)
+        self.tree_wifi.bind("<Button-2>", self.show_context_menu)  # BIND: right-click on Aqua
         
         self.status_wifi = ttk.Label(self.tab_wifi, text="Ready")
         self.status_wifi.pack(fill='x', padx=5, pady=2)
@@ -225,7 +227,11 @@ class NetScanApp(tk.Tk):
                 net['security'],
                 self.vendor_lookup.lookup(net['bssid'])
             ))
-        self.status_wifi.config(text=f"Scan Complete. Found {len(networks)} networks.")
+        status = f"Scan Complete. Found {len(networks)} networks."
+        note = getattr(self.wifi_scanner, "last_scan_note", "")
+        if note:
+            status += "  " + note
+        self.status_wifi.config(text=status)
 
     # --- Vendor Updates ---
     def update_vendor_in_ui(self, mac, vendor):

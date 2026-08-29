@@ -21,7 +21,7 @@ logging.basicConfig(
 logger = logging.getLogger("NetScan")
 
 def get_os_type() -> str:
-    """Returns 'Windows' or 'Linux'."""
+    """Returns 'Windows', 'Linux' or 'Darwin' (macOS)."""
     return platform.system()
 
 class MacVendorLookup:
