@@ -21,6 +21,9 @@ A vibe coded, zero-dependency network analysis tool written in Python with `tkin
 
 ## Requirements
 - Python 3.9 or newer. No third-party packages; `tkinter` must be available.
+- **Tk 8.6 or newer.** On macOS this rules out Apple's `/usr/bin/python3` — see
+  [macOS notes](#macos-notes). Check with
+  `python3 -c "import tkinter; print(tkinter.TkVersion)"`.
 - **OS**: Windows, Linux, or macOS.
 - **Permissions**: Some features (ARP parsing, WiFi scanning) work best with Admin/Root privileges locally.
 
@@ -50,16 +53,37 @@ not by this tool:
 A WiFi scan takes roughly 5 seconds on macOS, since `system_profiler` is slower than
 `netsh`/`nmcli`. It runs on a worker thread, so the UI stays responsive.
 
-If you use Apple's built-in `/usr/bin/python3`, `tkinter` is backed by the ancient
-Tk 8.5.9, which has known rendering bugs. A [python.org](https://www.python.org/downloads/macos/)
-build (Tk 8.6) is recommended. Right-click works either way — the context menu is bound
-to both `<Button-2>` and `<Button-3>`, since Aqua and X11 number the mouse buttons
-differently.
+### Do not use Apple's `/usr/bin/python3`
+
+Its `tkinter` is backed by Tk 8.5.9 (2010), whose drawing pipeline no longer
+works on current macOS: **the window opens completely blank.** The title bar and
+native `tk.Button`s appear, but everything Tk renders itself — frame
+backgrounds, labels, entries, canvas items, and every ttk widget — draws
+nothing. Resizing does not recover it, and no application-level workaround
+exists. `tk.Menu.post()` also fails there with an empty `TclError`, and
+`root.update()` never returns. NetScan prints a warning at startup when it
+detects Tk older than 8.6.
+
+Install a Python with a modern Tk instead:
+
+```bash
+brew install python-tk@3.13
+python3.13 main.py
+```
+
+A [python.org](https://www.python.org/downloads/macos/) installer (Tk 8.6) works
+equally well. Verified on macOS 26.5 with Homebrew Python 3.13 / Tk 9.0.
+
+The context menu is bound to both `<Button-2>` and `<Button-3>`, since Aqua and
+X11 number the mouse buttons differently, and it is drawn as a small `Toplevel`
+rather than a `tk.Menu`. Dismiss it by picking an entry, clicking elsewhere, or
+pressing Escape.
 
 ## Usage
 1. Run the application:
    ```bash
-   python main.py
+   python main.py        # Windows / Linux
+   python3.13 main.py    # macOS, via `brew install python-tk@3.13`
    ```
 2. **Host Tab**: Select your interface and click "Start Scan".
 3. **WiFi Tab**: Select your adapter and click "Scan WiFi".

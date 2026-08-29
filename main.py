@@ -5,9 +5,126 @@ import queue
 import time
 import csv
 import logging
+import platform
+import sys
 from core.network_scanner import NetworkScanner
 from core.wifi_scanner import WifiScanner
 from core.utils import MacVendorLookup, logger
+
+class PopupMenu(tk.Toplevel):
+    """A right-click menu built from plain widgets instead of tk.Menu.
+
+    tk.Menu.post() raises a bare TclError under Aqua on Apple's system Tk
+    8.5.9, so the context menu was unreachable on macOS however it was bound.
+    The window setup here mirrors ttk::combobox::PopdownToplevel, whose
+    popdown does work there, and behaves identically on Windows and X11.
+    """
+
+    _BG = "#ffffff"
+    _FG = "#1a1a1a"
+    _ACTIVE_BG = "#3478f6"
+    _ACTIVE_FG = "#ffffff"
+    _BORDER = "#b4b4b4"
+
+    def __init__(self, master, items):
+        super().__init__(master)
+        self.withdraw()
+        self._escape_binding = None
+
+        if self.tk.call("tk", "windowingsystem") == "aqua":
+            # The Mac window style is what makes the toplevel borderless and
+            # floating; overrideredirect is neither needed nor sufficient here.
+            self.tk.call("::tk::unsupported::MacWindowStyle", "style",
+                         self._w, "help", "noActivates hideOnSuspend")
+            self.resizable(False, False)
+        else:
+            self.overrideredirect(True)
+            self.attributes("-topmost", True)
+
+        border = tk.Frame(self, bg=self._BORDER)
+        border.pack(fill="both", expand=True)
+        body = tk.Frame(border, bg=self._BG)
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+
+        for label, command in items:
+            entry = tk.Label(body, text=label, anchor="w", padx=14, pady=4,
+                             bg=self._BG, fg=self._FG)
+            entry.pack(fill="x")
+            entry.bind("<Enter>", self._highlight)
+            entry.bind("<Leave>", self._unhighlight)
+            entry.bind("<ButtonRelease-1>", lambda e, c=command: self._invoke(c))
+
+        self.bind("<ButtonPress>", self._on_press)
+        self.bind("<Escape>", lambda e: self.unpost())
+        # A leaked global grab would freeze the desktop, so drop it if the menu
+        # is ever unmapped or destroyed by something other than unpost().
+        # <Unmap>/<Destroy> also reach us from the children, hence the guard.
+        self.bind("<Unmap>", self._ungrab)
+        self.bind("<Destroy>", self._ungrab)
+
+    def post(self, x_root, y_root):
+        """Show the menu at the given screen coordinates."""
+        self.update_idletasks()
+        width, height = self.winfo_reqwidth(), self.winfo_reqheight()
+        # Pull back onto the screen when right-clicking near an edge
+        x = max(0, min(x_root, self.winfo_screenwidth() - width))
+        y = max(0, min(y_root, self.winfo_screenheight() - height))
+        self.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        self.deiconify()
+        self.lift()
+        # The grab is taken here rather than from <Map>, which Tk may deliver a
+        # turn or more later -- long enough for the first click to slip past.
+        self.update_idletasks()
+        self._grab()
+        # Aqua's noActivates windows never take key focus, so Escape has to be
+        # caught on the main window as well as on the menu itself.
+        if self._escape_binding is None:
+            self._escape_binding = self.master.bind("<Escape>", lambda e: self.unpost(), "+")
+
+    def unpost(self):
+        if self._escape_binding is not None:
+            self.master.unbind("<Escape>", self._escape_binding)
+            self._escape_binding = None
+        self._ungrab()
+        self.withdraw()
+
+    def _invoke(self, command):
+        self.unpost()
+        command()
+
+    def _highlight(self, event):
+        event.widget.configure(bg=self._ACTIVE_BG, fg=self._ACTIVE_FG)
+
+    def _unhighlight(self, event):
+        event.widget.configure(bg=self._BG, fg=self._FG)
+
+    def _on_press(self, event):
+        # Under the grab every press in the app arrives here; dismiss only on
+        # the ones that land outside the menu.
+        target = self.winfo_containing(event.x_root, event.y_root)
+        path = str(target) if target else ""
+        if not (path == self._w or path.startswith(self._w + ".")):
+            self.unpost()
+
+    def _grab(self):
+        try:
+            self.grab_set_global()
+        except tk.TclError:
+            # A global grab can be refused; a local one still catches clicks
+            # elsewhere in NetScan, which is where they realistically land.
+            try:
+                self.grab_set()
+            except tk.TclError:
+                pass
+
+    def _ungrab(self, event=None):
+        if event is not None and event.widget is not self:
+            return
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+
 
 class NetScanApp(tk.Tk):
     def __init__(self):
@@ -49,10 +166,11 @@ class NetScanApp(tk.Tk):
         self.setup_wifi_tab()
         
         # Context Menu
-        self.context_menu = tk.Menu(self, tearoff=0)
-        self.context_menu.add_command(label="Copy IP", command=lambda: self.copy_selection("ip"))
-        self.context_menu.add_command(label="Copy MAC", command=lambda: self.copy_selection("mac"))
-        self.context_menu.add_command(label="Copy Row", command=lambda: self.copy_selection("row"))
+        self.context_menu = PopupMenu(self, [
+            ("Copy IP", lambda: self.copy_selection("ip")),
+            ("Copy MAC", lambda: self.copy_selection("mac")),
+            ("Copy Row", lambda: self.copy_selection("row")),
+        ])
 
     def setup_host_tab(self):
         # Controls Frame
@@ -321,6 +439,31 @@ class NetScanApp(tk.Tk):
 
 
 
+def check_tk_version():
+    """Warn when running on a Tk that cannot draw.
+
+    Apple's system Tk 8.5.9 (what /usr/bin/python3 links against) has no
+    working drawing pipeline on current macOS: the window and native buttons
+    appear, but everything Tk renders itself -- frame backgrounds, labels,
+    entries, canvas items and every ttk widget -- comes out blank. There is no
+    workaround from inside the application, so say so plainly rather than
+    leaving the user staring at an empty window.
+    """
+    if platform.system() != "Darwin" or tk.TkVersion >= 8.6:
+        return
+    sys.stderr.write(
+        "\n"
+        "NetScan: this Python is linked against Tk %s, which cannot draw on\n"
+        "current macOS -- the window will come up blank. Tk 8.6 or newer is\n"
+        "required. Either of these gives you one:\n"
+        "\n"
+        "    brew install python-tk@3.13 && python3.13 main.py\n"
+        "    https://www.python.org/downloads/macos/  (installer bundles Tk 8.6)\n"
+        "\n" % tk.TkVersion
+    )
+
+
 if __name__ == "__main__":
+    check_tk_version()
     app = NetScanApp()
     app.mainloop()
