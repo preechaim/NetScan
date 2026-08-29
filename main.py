@@ -165,10 +165,16 @@ class NetScanApp(tk.Tk):
         self.notebook.add(self.tab_wifi, text="WiFi Scanner")
         self.setup_wifi_tab()
         
-        # Context Menu
-        self.context_menu = PopupMenu(self, [
-            ("Copy IP", lambda: self.copy_selection("ip")),
-            ("Copy MAC", lambda: self.copy_selection("mac")),
+        # Context Menus. The two tabs name their first two columns
+        # differently, so each tree gets its own labels.
+        self.menu_host = PopupMenu(self, [
+            ("Copy IP", lambda: self.copy_selection("first")),
+            ("Copy MAC", lambda: self.copy_selection("second")),
+            ("Copy Row", lambda: self.copy_selection("row")),
+        ])
+        self.menu_wifi = PopupMenu(self, [
+            ("Copy SSID", lambda: self.copy_selection("first")),
+            ("Copy BSSID", lambda: self.copy_selection("second")),
             ("Copy Row", lambda: self.copy_selection("row")),
         ])
 
@@ -357,11 +363,17 @@ class NetScanApp(tk.Tk):
         # This is expensive O(N) but N is small (255 hosts). 
         # Better: store row IDs? For now, iterate matches.
         
-        # Helper to update tree
+        # Helper to update tree. MacVendorLookup keys on the upper-case,
+        # colon-separated form, but the trees hold whatever the scanner
+        # produced -- netsh prints BSSIDs lower-case -- so compare normalized
+        # or the WiFi Vendor column stays stuck on "Resolving...".
+        def normalize(addr):
+            return addr.upper().replace("-", ":")
+
         def update_tree(tree, mac_idx, vendor_idx):
             for item in tree.get_children():
                 vals = list(tree.item(item, 'values'))
-                if vals[mac_idx] == mac: # MAC/BSSID
+                if vals[mac_idx] and normalize(vals[mac_idx]) == mac: # MAC/BSSID
                     vals[vendor_idx] = vendor
                     tree.item(item, values=vals)
 
@@ -380,25 +392,24 @@ class NetScanApp(tk.Tk):
             event.widget.selection_set(item)
             
         if event.widget.selection():
-            self.context_menu.post(event.x_root, event.y_root)
+            menu = self.menu_wifi if event.widget is self.tree_wifi else self.menu_host
+            menu.post(event.x_root, event.y_root)
 
     def copy_selection(self, mode):
         tree = self._last_tree_widget
         selection = tree.selection()
         if not selection: return
         
+        # Both trees put the identifier first and the hardware address second
+        # (IP/MAC on the host tab, SSID/BSSID on the WiFi tab); the menu that
+        # posted supplies the label, so only the position matters here.
         data = []
         for item in selection:
             vals = tree.item(item, 'values')
-            if mode == "ip":
-                data.append(vals[0]) # IP or SSID? Host tab IP is 0. WiFi SSID is 0.
-                # Logic check: Which tab?
-                # Host: IP(0), MAC(1)
-                # WiFi: SSID(0), BSSID(1)
-                # If WiFi tab, "Copy IP" might act as "Copy SSID"? Let's assume strict.
-                # Or simplistic: column 0.
-            elif mode == "mac":
-                data.append(vals[1]) # MAC or BSSID
+            if mode == "first":
+                data.append(vals[0])
+            elif mode == "second":
+                data.append(vals[1])
             elif mode == "row":
                 data.append(", ".join(vals))
         
