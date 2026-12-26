@@ -8,6 +8,8 @@ import os
 import platform
 from typing import Optional
 
+from core import oui
+
 # Constants
 MAC_API_URL = "https://api.macvendors.com/"
 CACHE_FILE = "vendor_cache.json"
@@ -26,8 +28,10 @@ def get_os_type() -> str:
 
 class MacVendorLookup:
     """
-    Rate-limited background worker for looking up MAC vendors.
-    Respects the 1 request per second limit of macvendors.com.
+    MAC vendor lookup. The bundled IEEE registry (core/oui.py) answers
+    almost everything synchronously; prefixes it does not know fall back to a
+    rate-limited background worker that respects the 1 request per second
+    limit of macvendors.com.
     """
     _instance = None
     _lock = threading.Lock()
@@ -78,7 +82,16 @@ class MacVendorLookup:
             return ""
 
         mac = mac.upper().replace("-", ":")
-        
+
+        # Answer locally whenever possible: it is instant, works offline and
+        # keeps the MAC off the network. Randomized addresses come first --
+        # they have no vendor, whatever an earlier API lookup cached.
+        if oui.is_randomized(mac):
+            return oui.PRIVATE_ADDRESS
+        vendor = oui.lookup(mac)
+        if vendor:
+            return vendor
+
         with self._lock:
             if mac in self.cache:
                 return self.cache[mac]

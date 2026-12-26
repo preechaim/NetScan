@@ -34,8 +34,17 @@ class PopupMenu(tk.Toplevel):
         if self.tk.call("tk", "windowingsystem") == "aqua":
             # The Mac window style is what makes the toplevel borderless and
             # floating; overrideredirect is neither needed nor sufficient here.
-            self.tk.call("::tk::unsupported::MacWindowStyle", "style",
-                         self._w, "help", "noActivates hideOnSuspend")
+            try:
+                self.tk.call("::tk::unsupported::MacWindowStyle", "style",
+                             self._w, "help", "noActivates hideOnSuspend")
+            except tk.TclError:
+                # Tk 9.1 dropped MacWindowStyle; an empty style mask is its
+                # way of asking for a window with no title bar or border.
+                try:
+                    self.tk.call("wm", "attributes", self._w, "-stylemask", "")
+                    self.attributes("-topmost", True)
+                except tk.TclError:
+                    self.overrideredirect(True)
             self.resizable(False, False)
         else:
             self.overrideredirect(True)
@@ -130,7 +139,7 @@ class NetScanApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("NetScan")
-        self.geometry("900x600")
+        self.geometry("1150x600")
         
         # Style
         self.style = ttk.Style()
@@ -168,13 +177,14 @@ class NetScanApp(tk.Tk):
         # Context Menus. The two tabs name their first two columns
         # differently, so each tree gets its own labels.
         self.menu_host = PopupMenu(self, [
-            ("Copy IP", lambda: self.copy_selection("first")),
-            ("Copy MAC", lambda: self.copy_selection("second")),
+            ("Copy IP", lambda: self.copy_selection("IP")),
+            ("Copy MAC", lambda: self.copy_selection("MAC")),
+            ("Copy Name", lambda: self.copy_selection("Name")),
             ("Copy Row", lambda: self.copy_selection("row")),
         ])
         self.menu_wifi = PopupMenu(self, [
-            ("Copy SSID", lambda: self.copy_selection("first")),
-            ("Copy BSSID", lambda: self.copy_selection("second")),
+            ("Copy SSID", lambda: self.copy_selection("SSID")),
+            ("Copy BSSID", lambda: self.copy_selection("BSSID")),
             ("Copy Row", lambda: self.copy_selection("row")),
         ])
 
@@ -197,11 +207,13 @@ class NetScanApp(tk.Tk):
         self.progress_host.pack(side='left', fill='x', expand=True, padx=10)
         
         # Treeview
-        columns = ("IP", "MAC", "Vendor", "Hostname")
+        columns = ("IP", "Name", "Type", "Vendor", "Model", "MAC", "Hostname")
         self.tree_host = ttk.Treeview(self.tab_host, columns=columns, show='headings')
-        
+        self.host_rows = {}  # IP -> tree item id, so later evidence updates the row
+
         # Column Config
-        widths = {"IP": 120, "MAC": 140, "Vendor": 250, "Hostname": 200}
+        widths = {"IP": 110, "Name": 210, "Type": 150, "Vendor": 200,
+                  "Model": 170, "MAC": 135, "Hostname": 170}
         
         for col in columns:
             self.tree_host.heading(col, text=col, 
@@ -215,6 +227,9 @@ class NetScanApp(tk.Tk):
         # Status Bar
         self.status_host = ttk.Label(self.tab_host, text="Ready")
         self.status_host.pack(fill='x', padx=5, pady=2)
+        # Scan notes can be a sentence or two; wrap rather than clip them
+        self.tab_host.bind("<Configure>", lambda e: self.status_host.config(
+            wraplength=max(200, e.width - 20)) if e.widget is self.tab_host else None)
 
     def setup_wifi_tab(self):
         # Controls
@@ -291,6 +306,7 @@ class NetScanApp(tk.Tk):
 
             self.btn_host_scan.config(text="Stop Scan")
             self.tree_host.delete(*self.tree_host.get_children())
+            self.host_rows.clear()
             self.progress_host['value'] = 0
             self.status_host.config(text=f"Scanning {ip}/{netmask}...")
             
@@ -308,7 +324,11 @@ class NetScanApp(tk.Tk):
         def on_progress(current, total):
             self.after(0, self.update_host_progress, current, total)
             
-        self.net_scanner.scan_subnet(ip, netmask, callback=on_host_found, progress_callback=on_progress)
+        def on_status(text):
+            self.after(0, lambda: self.status_host.config(text=text))
+
+        self.net_scanner.scan_subnet(ip, netmask, callback=on_host_found,
+                                     progress_callback=on_progress, status_callback=on_status)
         self.after(0, self.on_host_scan_complete)
 
     def update_host_progress(self, current, total):
@@ -318,15 +338,32 @@ class NetScanApp(tk.Tk):
         self.status_host.config(text=f"Scanning... {percent}% ({current}/{total})")
 
     def add_host_row(self, host):
-        row_id = self.tree_host.insert("", "end", values=(
-            host['ip'], host['mac'], self.vendor_lookup.lookup(host['mac']), host['hostname']
-        ))
+        """Insert the host, or refresh its row if the scanner has learned more."""
+        values = (
+            host['ip'], host.get('name', ''), host.get('type', ''),
+            # The scanner fills vendor from the offline registry; the lookup
+            # worker covers the few prefixes that registry does not know.
+            host.get('vendor') or self.vendor_lookup.lookup(host['mac']),
+            host.get('model', ''), host['mac'], host['hostname'],
+        )
+        row_id = self.host_rows.get(host['ip'])
+        if row_id and self.tree_host.exists(row_id):
+            self.tree_host.item(row_id, values=values)
+            return
+        row_id = self.tree_host.insert("", "end", values=values)
+        self.host_rows[host['ip']] = row_id
         # Auto-scroll?
         self.tree_host.see(row_id)
 
     def on_host_scan_complete(self):
         self.btn_host_scan.config(text="Start Scan")
-        self.status_host.config(text="Scan Complete.")
+        if self.net_scanner.stop_event.is_set():
+            self.status_host.config(text=f"Scan stopped. Found {len(self.host_rows)} devices.")
+        else:
+            status = f"Scan Complete. Found {len(self.host_rows)} devices."
+            if self.net_scanner.last_scan_note:
+                status += "  " + self.net_scanner.last_scan_note
+            self.status_host.config(text=status)
         self.progress_host['value'] = 0
 
     # --- WiFi Scanning ---
@@ -370,15 +407,14 @@ class NetScanApp(tk.Tk):
         def normalize(addr):
             return addr.upper().replace("-", ":")
 
-        def update_tree(tree, mac_idx, vendor_idx):
+        def update_tree(tree, mac_col):
             for item in tree.get_children():
-                vals = list(tree.item(item, 'values'))
-                if vals[mac_idx] and normalize(vals[mac_idx]) == mac: # MAC/BSSID
-                    vals[vendor_idx] = vendor
-                    tree.item(item, values=vals)
+                current = tree.set(item, mac_col)
+                if current and normalize(current) == mac:
+                    tree.set(item, "Vendor", vendor)
 
-        self.after(0, lambda: update_tree(self.tree_host, 1, 2)) # IP, MAC, Vendor
-        self.after(0, lambda: update_tree(self.tree_wifi, 1, 5)) # SSID, BSSID, ..., Vendor
+        self.after(0, lambda: update_tree(self.tree_host, "MAC"))
+        self.after(0, lambda: update_tree(self.tree_wifi, "BSSID"))
 
     # --- Features ---
     def show_context_menu(self, event):
@@ -400,18 +436,14 @@ class NetScanApp(tk.Tk):
         selection = tree.selection()
         if not selection: return
         
-        # Both trees put the identifier first and the hardware address second
-        # (IP/MAC on the host tab, SSID/BSSID on the WiFi tab); the menu that
-        # posted supplies the label, so only the position matters here.
+        # mode is "row" or the name of the column to copy; each tree's menu
+        # only offers columns that tree has.
         data = []
         for item in selection:
-            vals = tree.item(item, 'values')
-            if mode == "first":
-                data.append(vals[0])
-            elif mode == "second":
-                data.append(vals[1])
-            elif mode == "row":
-                data.append(", ".join(vals))
+            if mode == "row":
+                data.append(", ".join(tree.item(item, 'values')))
+            else:
+                data.append(tree.set(item, mode))
         
         text = "\n".join(data)
         self.clipboard_clear()
@@ -437,11 +469,23 @@ class NetScanApp(tk.Tk):
     def treeview_sort_column(self, tv, col, reverse):
         l = [(tv.set(k, col), k) for k in tv.get_children('')]
         
-        # Try to sort as numbers if possible (e.g. Signal, Channel)
-        try:
-            l.sort(key=lambda t: int(str(t[0]).replace(' dBm', '').replace('%', '')), reverse=reverse)
-        except ValueError:
-            l.sort(key=lambda t: t[0].lower(), reverse=reverse)
+        # Try to sort as addresses (so .9 precedes .10), then as numbers
+        # (e.g. Signal, Channel), then as text
+        def as_address(t):
+            parts = t[0].split('.')
+            if len(parts) != 4:
+                raise ValueError(t[0])
+            return tuple(int(p) for p in parts)
+
+        def as_number(t):
+            return int(str(t[0]).replace(' dBm', '').replace('%', ''))
+
+        for key in (as_address, as_number, lambda t: t[0].lower()):
+            try:
+                l.sort(key=key, reverse=reverse)
+                break
+            except ValueError:
+                continue
 
         for index, (val, k) in enumerate(l):
             tv.move(k, '', index)
