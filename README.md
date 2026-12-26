@@ -1,4 +1,4 @@
-# NetScan Pro
+# NetScan
 **Cross-Platform Network & WiFi Security Scanner**
 
 A vibe coded, zero-dependency network analysis tool written in Python with `tkinter`.
